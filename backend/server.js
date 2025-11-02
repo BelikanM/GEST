@@ -1,7 +1,3 @@
-// ========================================
-// SERVER.JS - APPLICATION PRINCIPALE
-// ========================================
-
 require('dotenv').config();
 const express = require('express');
 const mongoose = require('mongoose');
@@ -110,8 +106,8 @@ const publicationSchema = new mongoose.Schema({
     filename: { type: String, required: true }
   }],
   location: {
-    type: { type: String, enum: ['Point'], default: 'Point' },
-    coordinates: { type: [Number], default: [] },
+    latitude: { type: Number },
+    longitude: { type: Number },
     address: { type: String },
     placeName: { type: String }
   },
@@ -128,8 +124,22 @@ const publicationSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now }
 });
-publicationSchema.index({ location: '2dsphere' });
 const Publication = mongoose.model('Publication', publicationSchema);
+
+// Modèle Marqueur
+const markerSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  latitude: { type: Number, required: true },
+  longitude: { type: Number, required: true },
+  title: { type: String, required: true },
+  comment: { type: String, default: '' },
+  color: { type: String, default: '#FF0000' },
+  photos: [{ type: String }], // URLs des photos
+  videos: [{ type: String }], // URLs des vidéos
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+const Marker = mongoose.model('Marker', markerSchema);
 
 // ========================================
 // CONFIGURATION UPLOADS SPÉCIFIQUES
@@ -179,6 +189,35 @@ const publicationUpload = multer({
   }
 });
 
+// Upload pour marqueurs (images + vidéos)
+const markerStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const dir = 'uploads/markers/';
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (req, file, cb) => {
+    const unique = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, 'marker-' + unique + path.extname(file.originalname));
+  }
+});
+
+const markerUpload = multer({
+  storage: markerStorage,
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = [
+      'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp',
+      'video/mp4', 'video/avi', 'video/mov', 'video/wmv', 'video/flv', 'video/webm', 'video/mkv'
+    ];
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Seules les images et vidéos sont autorisées'), false);
+    }
+  }
+});
+
 // ========================================
 // CONFIGURATION EMAIL (NODEMAILER)
 // ========================================
@@ -198,11 +237,38 @@ const generateOTP = () => crypto.randomInt(100000, 999999).toString();
 // ========================================
 
 const verifyToken = (req, res, next) => {
-  const token = req.headers['authorization']?.split(' ')[1];
-  if (!token) return res.status(401).json({ message: 'Token manquant' });
+  console.log('\n=== VÉRIFICATION TOKEN ===');
+  console.log('URL:', req.method, req.originalUrl);
+  console.log('Headers Authorization:', req.headers['authorization']);
+  
+  const authHeader = req.headers['authorization'];
+  if (!authHeader) {
+    console.log('❌ Erreur: Header Authorization manquant');
+    return res.status(401).json({ message: 'Token manquant - Header Authorization requis' });
+  }
+
+  const token = authHeader.split(' ')[1];
+  if (!token || token === 'null') {
+    console.log('❌ Erreur: Token manquant après "Bearer" ou égal à "null"');
+    return res.status(401).json({ message: 'Token manquant ou invalide - Format: Bearer <token>' });
+  }
+
+  console.log('Token reçu (premiers 20 caractères):', token.substring(0, 20) + '...');
+  console.log('JWT_SECRET défini:', !!process.env.JWT_SECRET);
 
   jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ message: 'Token invalide' });
+    if (err) {
+      console.log('❌ Erreur JWT:', err.message);
+      console.log('Type erreur:', err.name);
+      if (err.name === 'TokenExpiredError') {
+        return res.status(403).json({ message: 'Token expiré', expired: true });
+      }
+      if (err.name === 'JsonWebTokenError') {
+        return res.status(403).json({ message: 'Token invalide - ' + err.message });
+      }
+      return res.status(403).json({ message: 'Token invalide' });
+    }
+    console.log('✅ Token valide pour userId:', user.userId, 'email:', user.email);
     req.user = user;
     next();
   });
@@ -295,39 +361,86 @@ app.post('/api/auth/login', async (req, res) => {
 
 // Vérification OTP + JWT
 app.post('/api/auth/verify-otp', async (req, res) => {
+  console.log('\n=== VÉRIFICATION OTP ===');
   const { email, otp } = req.body;
+  console.log('Email:', email);
+  console.log('OTP reçu:', otp);
+  
   const user = await User.findOne({ email });
+  if (!user) {
+    console.log('❌ Utilisateur non trouvé');
+    return res.status(400).json({ message: 'Utilisateur non trouvé' });
+  }
+
+  console.log('OTP stocké:', user.otp);
+  console.log('OTP expire à:', user.otpExpires);
+  console.log('Date actuelle:', new Date());
+  console.log('OTP expiré?', Date.now() > user.otpExpires);
+
   if (!user || user.otp !== otp || Date.now() > user.otpExpires) {
+    console.log('❌ OTP invalide ou expiré');
     return res.status(400).json({ message: 'OTP invalide ou expiré' });
   }
 
+  console.log('✅ OTP valide, génération des tokens...');
+  console.log('JWT_SECRET:', process.env.JWT_SECRET ? 'Défini (longueur: ' + process.env.JWT_SECRET.length + ')' : 'NON DÉFINI!');
+  console.log('JWT_REFRESH_SECRET:', process.env.JWT_REFRESH_SECRET ? 'Défini' : 'NON DÉFINI!');
+
   const accessToken = jwt.sign({ userId: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: '15m' });
   const refreshToken = jwt.sign({ userId: user._id }, process.env.JWT_REFRESH_SECRET, { expiresIn: '7d' });
+
+  console.log('Access Token généré (premiers 30 car):', accessToken.substring(0, 30) + '...');
+  console.log('Refresh Token généré (premiers 30 car):', refreshToken.substring(0, 30) + '...');
 
   user.otp = undefined;
   user.otpExpires = undefined;
   user.isVerified = true;
   await user.save();
 
+  console.log('✅ Utilisateur sauvegardé, tokens envoyés');
+
   res.json({
     message: 'Connexion réussie',
     accessToken,
     refreshToken,
-    user: { email: user.email, name: user.name, profileImage: user.profileImage ? `http://192.168.1.65:5000/${user.profileImage}` : '', status: user.status }
+    user: { 
+      email: user.email, 
+      name: user.name, 
+      profileImage: user.profileImage ? `http://192.168.1.65:5000/${user.profileImage}` : '', 
+      status: user.status 
+    }
   });
 });
 
 // Rafraîchir le token
 app.post('/api/auth/refresh-token', (req, res) => {
+  console.log('\n=== RAFRAÎCHISSEMENT TOKEN ===');
   const { refreshToken } = req.body;
-  if (!refreshToken) return res.status(401).json({ message: 'Token requis' });
+  
+  if (!refreshToken) {
+    console.log('❌ Refresh token manquant');
+    return res.status(401).json({ message: 'Refresh token requis' });
+  }
+
+  console.log('Refresh token reçu (premiers 30 car):', refreshToken.substring(0, 30) + '...');
 
   jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET, async (err, decoded) => {
-    if (err) return res.status(403).json({ message: 'Token invalide' });
+    if (err) {
+      console.log('❌ Erreur vérification refresh token:', err.message);
+      return res.status(403).json({ message: 'Refresh token invalide' });
+    }
+    
+    console.log('✅ Refresh token valide, userId:', decoded.userId);
+    
     const user = await User.findById(decoded.userId);
-    if (!user) return res.status(404).json({ message: 'Utilisateur non trouvé' });
+    if (!user) {
+      console.log('❌ Utilisateur non trouvé');
+      return res.status(404).json({ message: 'Utilisateur non trouvé' });
+    }
 
     const newAccessToken = jwt.sign({ userId: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: '15m' });
+    console.log('✅ Nouveau access token généré (premiers 30 car):', newAccessToken.substring(0, 30) + '...');
+    
     res.json({ accessToken: newAccessToken });
   });
 });
@@ -404,8 +517,17 @@ app.delete('/api/user/delete-account', verifyToken, async (req, res) => {
 // ========================================
 
 app.post('/api/publications', verifyToken, publicationUpload.array('media', 10), async (req, res) => {
+  console.log('\n=== CRÉATION PUBLICATION ===');
+  console.log('User ID:', req.user.userId);
+  console.log('Content:', req.body.content?.substring(0, 50) + '...');
+  console.log('Type:', req.body.type);
+  console.log('Fichiers uploadés:', req.files?.length || 0);
+  
   const { content, type, latitude, longitude, address, placeName, tags, category, visibility } = req.body;
-  if (!content?.trim()) return res.status(400).json({ message: 'Contenu requis' });
+  if (!content?.trim()) {
+    console.log('❌ Contenu manquant');
+    return res.status(400).json({ message: 'Contenu requis' });
+  }
 
   const media = req.files?.map(file => ({
     type: file.mimetype.startsWith('image/') ? 'image' : 'video',
@@ -413,14 +535,12 @@ app.post('/api/publications', verifyToken, publicationUpload.array('media', 10),
     filename: file.filename
   })) || [];
 
-  const location = latitude && longitude ? {
-    type: 'Point',
-    coordinates: [parseFloat(longitude), parseFloat(latitude)],
-    address,
-    placeName
-  } : undefined;
-
+  const location = latitude && longitude ? { latitude: +latitude, longitude: +longitude, address, placeName } : undefined;
   const tagsArray = tags ? tags.split(',').map(t => t.trim()).filter(Boolean) : [];
+
+  console.log('Médias:', media.length);
+  console.log('Localisation:', location ? 'Oui' : 'Non');
+  console.log('Tags:', tagsArray.length);
 
   const pub = new Publication({
     userId: req.user.userId,
@@ -436,39 +556,28 @@ app.post('/api/publications', verifyToken, publicationUpload.array('media', 10),
   await pub.save();
   await pub.populate('userId', 'name email profileImage');
 
-  const pubObj = pub.toObject();
-  pubObj.userId.profileImage = pubObj.userId.profileImage ? `http://192.168.1.65:5000/${pubObj.userId.profileImage}` : '';
-
-  res.status(201).json({ message: 'Publication créée', publication: pubObj });
+  console.log('✅ Publication créée, ID:', pub._id);
+  res.status(201).json({ message: 'Publication créée', publication: pub });
 });
 
 app.get('/api/publications', verifyToken, async (req, res) => {
+  console.log('\n=== RÉCUPÉRATION PUBLICATIONS ===');
+  console.log('User ID:', req.user.userId);
   const page = +req.query.page || 1;
   const limit = +req.query.limit || 20;
   const skip = (page - 1) * limit;
+  console.log('Page:', page, 'Limit:', limit);
 
-  let publications = await Publication.find({ isActive: true })
+  const publications = await Publication.find({ isActive: true })
     .populate('userId', 'name email profileImage')
     .populate('comments.userId', 'name email profileImage')
     .sort({ createdAt: -1 })
     .skip(skip)
     .limit(limit);
 
-  publications = publications.map(p => {
-    const po = p.toObject();
-    po.userId.profileImage = po.userId.profileImage ? `http://192.168.1.65:5000/${po.userId.profileImage}` : '';
-    po.comments = po.comments.map(c => ({
-      ...c,
-      userId: {
-        ...c.userId,
-        profileImage: c.userId.profileImage ? `http://192.168.1.65:5000/${c.userId.profileImage}` : ''
-      }
-    }));
-    return po;
-  });
-
   const total = await Publication.countDocuments({ isActive: true });
 
+  console.log('✅ Publications trouvées:', publications.length, '/', total);
   res.json({
     publications,
     pagination: { currentPage: page, totalPages: Math.ceil(total / limit), total }
@@ -476,50 +585,18 @@ app.get('/api/publications', verifyToken, async (req, res) => {
 });
 
 app.get('/api/publications/user/:userId', verifyToken, async (req, res) => {
-  let publications = await Publication.find({ userId: req.params.userId, isActive: true })
+  const publications = await Publication.find({ userId: req.params.userId, isActive: true })
     .populate('userId', 'name email profileImage')
     .sort({ createdAt: -1 });
-  
-  publications = publications.map(p => {
-    const po = p.toObject();
-    po.userId.profileImage = po.userId.profileImage ? `http://192.168.1.65:5000/${po.userId.profileImage}` : '';
-    return po;
-  });
-
   res.json({ publications });
 });
 
 app.get('/api/publications/:id', verifyToken, async (req, res) => {
-  let pub = await Publication.findById(req.params.id)
+  const pub = await Publication.findById(req.params.id)
     .populate('userId', 'name email profileImage')
     .populate('comments.userId', 'name email profileImage');
   if (!pub || !pub.isActive) return res.status(404).json({ message: 'Non trouvée' });
-
-  const pubObj = pub.toObject();
-  pubObj.userId.profileImage = pubObj.userId.profileImage ? `http://192.168.1.65:5000/${pubObj.userId.profileImage}` : '';
-  pubObj.comments = pubObj.comments.map(c => ({
-    ...c,
-    userId: {
-      ...c.userId,
-      profileImage: c.userId.profileImage ? `http://192.168.1.65:5000/${c.userId.profileImage}` : ''
-    }
-  }));
-
-  res.json({ publication: pubObj });
-});
-
-app.get('/api/publications/:id/comments', verifyToken, async (req, res) => {
-  const pub = await Publication.findById(req.params.id).select('comments');
-  if (!pub) return res.status(404).json({ message: 'Publication not found' });
-  await pub.populate('comments.userId', 'name email profileImage');
-
-  const comments = pub.comments.map(c => {
-    const co = c.toObject();
-    co.userId.profileImage = co.userId.profileImage ? `http://192.168.1.65:5000/${co.userId.profileImage}` : '';
-    return co;
-  });
-
-  res.json({ comments });
+  res.json({ publication: pub });
 });
 
 app.put('/api/publications/:id', verifyToken, publicationUpload.array('media', 10), async (req, res) => {
@@ -535,12 +612,7 @@ app.put('/api/publications/:id', verifyToken, publicationUpload.array('media', 1
       filename: f.filename
     }));
   }
-  if (latitude && longitude) pub.location = {
-    type: 'Point',
-    coordinates: [parseFloat(longitude), parseFloat(latitude)],
-    address,
-    placeName
-  };
+  if (latitude && longitude) pub.location = { latitude: +latitude, longitude: +longitude, address, placeName };
   if (tags !== undefined) pub.tags = tags.split(',').map(t => t.trim()).filter(Boolean);
   if (category !== undefined) pub.category = category;
   if (visibility !== undefined) pub.visibility = visibility;
@@ -549,10 +621,7 @@ app.put('/api/publications/:id', verifyToken, publicationUpload.array('media', 1
   await pub.save();
   await pub.populate('userId', 'name email profileImage');
 
-  const pubObj = pub.toObject();
-  pubObj.userId.profileImage = pubObj.userId.profileImage ? `http://192.168.1.65:5000/${pubObj.userId.profileImage}` : '';
-
-  res.json({ message: 'Mise à jour OK', publication: pubObj });
+  res.json({ message: 'Mise à jour OK', publication: pub });
 });
 
 app.delete('/api/publications/:id', verifyToken, async (req, res) => {
@@ -580,20 +649,52 @@ app.post('/api/publications/:id/like', verifyToken, async (req, res) => {
   res.json({ message: index > -1 ? 'Like retiré' : 'Liké', likesCount: pub.likes.length });
 });
 
+// Récupérer les commentaires d'une publication
+app.get('/api/publications/:id/comments', verifyToken, async (req, res) => {
+  try {
+    const pub = await Publication.findById(req.params.id)
+      .populate('comments.userId', 'name email profileImage');
+    if (!pub || !pub.isActive) return res.status(404).json({ message: 'Publication non trouvée' });
+
+    const commentsWithUrls = pub.comments.map(comment => ({
+      ...comment.toObject(),
+      userId: comment.userId ? {
+        ...comment.userId.toObject(),
+        profileImage: comment.userId.profileImage ? `http://192.168.1.65:5000/${comment.userId.profileImage}` : ''
+      } : null
+    }));
+
+    res.json({ comments: commentsWithUrls });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Ajouter un commentaire
 app.post('/api/publications/:id/comments', verifyToken, async (req, res) => {
   const { content } = req.body;
   if (!content?.trim()) return res.status(400).json({ message: 'Commentaire requis' });
 
   const pub = await Publication.findById(req.params.id);
+  if (!pub || !pub.isActive) return res.status(404).json({ message: 'Publication non trouvée' });
+
   pub.comments.push({ userId: req.user.userId, content: content.trim() });
   await pub.save();
 
-  let comment = pub.comments[pub.comments.length - 1];
-  await Publication.populate(comment, {path: 'userId', select: 'name email profileImage'});
-  const commentObj = comment.toObject();
-  commentObj.userId.profileImage = commentObj.userId.profileImage ? `http://192.168.1.65:5000/${commentObj.userId.profileImage}` : '';
+  const comment = pub.comments[pub.comments.length - 1];
+  await pub.populate('comments.userId', 'name email profileImage');
 
-  res.status(201).json({ comment: commentObj });
+  res.status(201).json({ 
+    message: 'Commentaire ajouté',
+    comment: {
+      ...comment.toObject(),
+      userId: comment.userId ? {
+        ...comment.userId.toObject(),
+        profileImage: comment.userId.profileImage ? `http://192.168.1.65:5000/${comment.userId.profileImage}` : ''
+      } : null
+    }
+  });
 });
 
 app.delete('/api/publications/:id/media/:mediaIndex', verifyToken, async (req, res) => {
@@ -611,6 +712,283 @@ app.delete('/api/publications/:id/media/:mediaIndex', verifyToken, async (req, r
   await pub.save();
 
   res.json({ message: 'Média supprimé', media: pub.media });
+});
+
+// ========================================
+// ROUTES : MARQUEURS
+// ========================================
+
+// Créer un marqueur
+app.post('/api/markers', verifyToken, markerUpload.fields([
+  { name: 'photos', maxCount: 10 },
+  { name: 'videos', maxCount: 5 }
+]), async (req, res) => {
+  console.log('\n=== CRÉATION MARQUEUR ===');
+  console.log('User ID:', req.user.userId);
+  console.log('Latitude:', req.body.latitude);
+  console.log('Longitude:', req.body.longitude);
+  console.log('Title:', req.body.title);
+  console.log('Photos:', req.files?.photos?.length || 0);
+  console.log('Videos:', req.files?.videos?.length || 0);
+
+  const { latitude, longitude, title, comment, color, userId } = req.body;
+  if (!latitude || !longitude || !title) {
+    console.log('❌ Champs requis manquants');
+    return res.status(400).json({ message: 'Latitude, longitude et titre requis' });
+  }
+
+  try {
+    const photos = req.files?.photos?.map(file => 
+      `http://192.168.1.65:5000/${file.path.replace(/\\/g, '/')}`
+    ) || [];
+    
+    const videos = req.files?.videos?.map(file => 
+      `http://192.168.1.65:5000/${file.path.replace(/\\/g, '/')}`
+    ) || [];
+
+    const marker = new Marker({
+      userId: req.user.userId,
+      latitude: parseFloat(latitude),
+      longitude: parseFloat(longitude),
+      title: title.trim(),
+      comment: comment?.trim() || '',
+      color: color || '#FF0000',
+      photos,
+      videos
+    });
+
+    await marker.save();
+    await marker.populate('userId', 'name email');
+
+    console.log('✅ Marqueur créé, ID:', marker._id);
+    res.status(201).json({ message: 'Marqueur créé', marker });
+  } catch (err) {
+    console.error('❌ Erreur création marqueur:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Récupérer tous les marqueurs
+app.get('/api/markers', verifyToken, async (req, res) => {
+  console.log('\n=== RÉCUPÉRATION MARQUEURS ===');
+  console.log('User ID:', req.user.userId);
+
+  try {
+    const markers = await Marker.find()
+      .populate('userId', 'name email')
+      .sort({ createdAt: -1 });
+
+    console.log('✅ Marqueurs trouvés:', markers.length);
+    res.json({ markers });
+  } catch (err) {
+    console.error('❌ Erreur récupération marqueurs:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Récupérer les marqueurs d'un utilisateur
+app.get('/api/markers/user/:userId', verifyToken, async (req, res) => {
+  console.log('\n=== RÉCUPÉRATION MARQUEURS UTILISATEUR ===');
+  console.log('User ID demandé:', req.params.userId);
+  console.log('User ID connecté:', req.user.userId);
+
+  try {
+    const markers = await Marker.find({ userId: req.params.userId })
+      .populate('userId', 'name email')
+      .sort({ createdAt: -1 });
+
+    console.log('✅ Marqueurs utilisateur trouvés:', markers.length);
+    res.json({ markers });
+  } catch (err) {
+    console.error('❌ Erreur récupération marqueurs utilisateur:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Récupérer un marqueur par ID
+app.get('/api/markers/:id', verifyToken, async (req, res) => {
+  console.log('\n=== RÉCUPÉRATION MARQUEUR PAR ID ===');
+  console.log('Marker ID:', req.params.id);
+
+  try {
+    const marker = await Marker.findById(req.params.id)
+      .populate('userId', 'name email');
+
+    if (!marker) {
+      console.log('❌ Marqueur non trouvé');
+      return res.status(404).json({ message: 'Marqueur non trouvé' });
+    }
+
+    console.log('✅ Marqueur trouvé');
+    res.json({ marker });
+  } catch (err) {
+    console.error('❌ Erreur récupération marqueur:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Mettre à jour un marqueur
+app.put('/api/markers/:id', verifyToken, markerUpload.fields([
+  { name: 'photos', maxCount: 10 },
+  { name: 'videos', maxCount: 5 }
+]), async (req, res) => {
+  console.log('\n=== MISE À JOUR MARQUEUR ===');
+  console.log('Marker ID:', req.params.id);
+  console.log('User ID:', req.user.userId);
+
+  try {
+    const marker = await Marker.findById(req.params.id);
+    if (!marker) {
+      console.log('❌ Marqueur non trouvé');
+      return res.status(404).json({ message: 'Marqueur non trouvé' });
+    }
+
+    if (marker.userId.toString() !== req.user.userId) {
+      console.log('❌ Accès refusé');
+      return res.status(403).json({ message: 'Accès refusé' });
+    }
+
+    const { title, comment, color } = req.body;
+    
+    if (title !== undefined) marker.title = title.trim();
+    if (comment !== undefined) marker.comment = comment.trim();
+    if (color !== undefined) marker.color = color;
+
+    // Ajouter de nouveaux fichiers si fournis
+    if (req.files?.photos?.length) {
+      const newPhotos = req.files.photos.map(file => 
+        `http://192.168.1.65:5000/${file.path.replace(/\\/g, '/')}`
+      );
+      marker.photos.push(...newPhotos);
+    }
+
+    if (req.files?.videos?.length) {
+      const newVideos = req.files.videos.map(file => 
+        `http://192.168.1.65:5000/${file.path.replace(/\\/g, '/')}`
+      );
+      marker.videos.push(...newVideos);
+    }
+
+    marker.updatedAt = new Date();
+    await marker.save();
+    await marker.populate('userId', 'name email');
+
+    console.log('✅ Marqueur mis à jour');
+    res.json({ message: 'Marqueur mis à jour', marker });
+  } catch (err) {
+    console.error('❌ Erreur mise à jour marqueur:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Supprimer un marqueur
+app.delete('/api/markers/:id', verifyToken, async (req, res) => {
+  console.log('\n=== SUPPRESSION MARQUEUR ===');
+  console.log('Marker ID:', req.params.id);
+  console.log('User ID:', req.user.userId);
+
+  try {
+    const marker = await Marker.findById(req.params.id);
+    if (!marker) {
+      console.log('❌ Marqueur non trouvé');
+      return res.status(404).json({ message: 'Marqueur non trouvé' });
+    }
+
+    if (marker.userId.toString() !== req.user.userId) {
+      console.log('❌ Accès refusé');
+      return res.status(403).json({ message: 'Accès refusé' });
+    }
+
+    // Supprimer les fichiers associés
+    marker.photos.forEach(photoUrl => {
+      try {
+        const photoPath = photoUrl.replace('http://192.168.1.65:5000/', '');
+        const fullPath = path.join(__dirname, photoPath);
+        if (fs.existsSync(fullPath)) {
+          fs.unlinkSync(fullPath);
+          console.log('Photo supprimée:', fullPath);
+        }
+      } catch (err) {
+        console.error('Erreur suppression photo:', err);
+      }
+    });
+
+    marker.videos.forEach(videoUrl => {
+      try {
+        const videoPath = videoUrl.replace('http://192.168.1.65:5000/', '');
+        const fullPath = path.join(__dirname, videoPath);
+        if (fs.existsSync(fullPath)) {
+          fs.unlinkSync(fullPath);
+          console.log('Vidéo supprimée:', fullPath);
+        }
+      } catch (err) {
+        console.error('Erreur suppression vidéo:', err);
+      }
+    });
+
+    await Marker.findByIdAndDelete(req.params.id);
+    console.log('✅ Marqueur supprimé');
+    res.json({ message: 'Marqueur supprimé' });
+  } catch (err) {
+    console.error('❌ Erreur suppression marqueur:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
+});
+
+// Supprimer un média d'un marqueur
+app.delete('/api/markers/:id/media/:type/:index', verifyToken, async (req, res) => {
+  console.log('\n=== SUPPRESSION MÉDIA MARQUEUR ===');
+  console.log('Marker ID:', req.params.id);
+  console.log('Type:', req.params.type);
+  console.log('Index:', req.params.index);
+
+  try {
+    const marker = await Marker.findById(req.params.id);
+    if (!marker) {
+      console.log('❌ Marqueur non trouvé');
+      return res.status(404).json({ message: 'Marqueur non trouvé' });
+    }
+
+    if (marker.userId.toString() !== req.user.userId) {
+      console.log('❌ Accès refusé');
+      return res.status(403).json({ message: 'Accès refusé' });
+    }
+
+    const { type, index } = req.params;
+    const idx = parseInt(index);
+
+    if (type === 'photo' && idx >= 0 && idx < marker.photos.length) {
+      const photoUrl = marker.photos[idx];
+      const photoPath = photoUrl.replace('http://192.168.1.65:5000/', '');
+      const fullPath = path.join(__dirname, photoPath);
+      if (fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+        console.log('Photo supprimée:', fullPath);
+      }
+      marker.photos.splice(idx, 1);
+    } else if (type === 'video' && idx >= 0 && idx < marker.videos.length) {
+      const videoUrl = marker.videos[idx];
+      const videoPath = videoUrl.replace('http://192.168.1.65:5000/', '');
+      const fullPath = path.join(__dirname, videoPath);
+      if (fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+        console.log('Vidéo supprimée:', fullPath);
+      }
+      marker.videos.splice(idx, 1);
+    } else {
+      console.log('❌ Type ou index invalide');
+      return res.status(400).json({ message: 'Type ou index invalide' });
+    }
+
+    marker.updatedAt = new Date();
+    await marker.save();
+
+    console.log('✅ Média supprimé');
+    res.json({ message: 'Média supprimé', marker });
+  } catch (err) {
+    console.error('❌ Erreur suppression média:', err);
+    res.status(500).json({ message: 'Erreur serveur' });
+  }
 });
 
 // ========================================
@@ -814,6 +1192,21 @@ const PORT = process.env.PORT || 5000;
 const HOST = '0.0.0.0';
 
 app.listen(PORT, HOST, () => {
-  console.log(`Serveur démarré sur http://localhost:${PORT}`);
-  console.log(`Réseau local : http://192.168.1.65:${PORT}`);
+  console.log('\n========================================');
+  console.log('🚀 SERVEUR DÉMARRÉ');
+  console.log('========================================');
+  console.log(`📍 Local: http://localhost:${PORT}`);
+  console.log(`🌐 Réseau: http://192.168.1.65:${PORT}`);
+  console.log('========================================');
+  console.log('🔐 CONFIGURATION SÉCURITÉ:');
+  console.log('   JWT_SECRET:', process.env.JWT_SECRET ? '✅ Défini (' + process.env.JWT_SECRET.length + ' caractères)' : '❌ NON DÉFINI');
+  console.log('   JWT_REFRESH_SECRET:', process.env.JWT_REFRESH_SECRET ? '✅ Défini' : '❌ NON DÉFINI');
+  console.log('========================================');
+  console.log('📧 CONFIGURATION EMAIL:');
+  console.log('   EMAIL_USER:', process.env.EMAIL_USER ? '✅ ' + process.env.EMAIL_USER : '❌ NON DÉFINI');
+  console.log('   EMAIL_PASS:', process.env.EMAIL_PASS ? '✅ Défini' : '❌ NON DÉFINI');
+  console.log('========================================');
+  console.log('💾 CONFIGURATION DATABASE:');
+  console.log('   MONGO_URI:', process.env.MONGO_URI ? '✅ Défini' : '❌ NON DÉFINI');
+  console.log('========================================\n');
 });

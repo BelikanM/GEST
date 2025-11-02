@@ -74,7 +74,7 @@ class CustomNavigationBarState extends State<CustomNavigationBar>
         children: [
           _buildNavItem(0, Icons.home_rounded, 'Accueil'),
           _buildNavItem(1, Icons.search_rounded, 'Rechercher'),
-          _buildNavItem(2, Icons.add_circle_rounded, 'Créer'),
+          _buildNavItem(2, Icons.gps_fixed, 'GPS'),
           _buildNavItem(3, Icons.notifications_rounded, 'Notifications'),
           _buildNavItem(4, Icons.person_rounded, 'Profil'),
         ],

@@ -1,14 +1,14 @@
 import 'package:flutter/material.dart';
-import 'dart:convert';
-import 'dart:io';
-import 'package:http/http.dart' as http;
-import 'package:image_picker/image_picker.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
 import '../widgets/patterned_background.dart';
 import '../services/geo_tracker_service.dart';
+import '../services/auth_service.dart';
 
 class CreatePage extends StatefulWidget {
   const CreatePage({super.key});
@@ -19,25 +19,20 @@ class CreatePage extends StatefulWidget {
 
 class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMixin {
 
-  final TextEditingController _contentController = TextEditingController();
-  final TextEditingController _tagsController = TextEditingController();
-  final ImagePicker _picker = ImagePicker();
   final GeoTrackerService _geoTracker = GeoTrackerService();
   final MapController _mapController = MapController();
+  final ImagePicker _imagePicker = ImagePicker();
 
   // Animation pour le zoom au survol
   late AnimationController _zoomAnimationController;
   late Animation<double> _zoomAnimation;
 
-  bool _isLoading = false;
   bool _isLocationLoading = false;
-  bool _showMap = false;
   bool _isTrackingEnabled = false;
   bool _showAdvancedMapSettings = false;
-
-  // Médias
-  final List<File> _selectedImages = [];
-  final List<File> _selectedVideos = [];
+  bool _showLayerControl = false;
+  bool _showMarkerControl = false;
+  bool _placingMarker = false;
 
   // Géolocalisation
   Position? _currentPosition;
@@ -48,25 +43,71 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
   int _maxZoom = 18;
   bool _hdEnabled = false;
 
+  // Couches de carte
+  final List<Map<String, dynamic>> _tileLayers = [
+    {
+      'name': 'OpenStreetMap',
+      'url': 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      'attribution': '© OpenStreetMap contributors',
+      'subdomains': 'abc',
+    },
+    {
+      'name': 'OpenTopoMap',
+      'url': 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+      'attribution': '© OpenTopoMap',
+      'subdomains': 'abc',
+    },
+    {
+      'name': 'Carto Positron',
+      'url': 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+      'attribution': '© Carto',
+      'subdomains': 'abcd',
+    },
+    {
+      'name': 'Carto Dark Matter',
+      'url': 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+      'attribution': '© Carto',
+      'subdomains': 'abcd',
+    },
+    {
+      'name': 'Esri World Imagery',
+      'url': 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      'attribution': 'Tiles © Esri',
+    },
+  ];
+
+  int _currentTileIndex = 0;
+
   // Liste des utilisateurs avec leur position (pour le suivi temps réel)
   final List<Map<String, dynamic>> _usersPositions = [];
 
-  // Catégorie et visibilité
-  String _selectedCategory = 'Général';
-  String _selectedVisibility = 'public';
+  // Marqueurs personnalisés
+  final List<Map<String, dynamic>> _customMarkers = [];
 
-  final List<String> _categories = [
-    'Général', 'Actualités', 'Sport', 'Culture', 'Technologie',
-    'Voyage', 'Cuisine', 'Santé', 'Éducation', 'Divertissement'
+  // États pour les modales
+  bool _showAddMarkerModal = false;
+  LatLng? _newMarkerPosition;
+
+  // Contrôleurs pour les formulaires
+  final TextEditingController _titleController = TextEditingController();
+  final TextEditingController _commentController = TextEditingController();
+  Color _markerColor = Colors.red;
+
+  // Couleurs prédéfinies pour les marqueurs
+  final List<Color> _markerColors = [
+    Colors.red,
+    Colors.blue,
+    Colors.green,
+    Colors.yellow,
+    Colors.purple,
+    Colors.orange,
+    Colors.pink,
+    Colors.teal,
   ];
 
-  final List<String> _visibilities = [
-    'public', 'friends', 'private'
-  ];
-
-  // Publications existantes
-  List<Map<String, dynamic>> _publications = [];
-  bool _isLoadingPublications = false;
+  // Fichiers sélectionnés
+  List<XFile> _selectedPhotos = [];
+  List<XFile> _selectedVideos = [];
 
   @override
   void initState() {
@@ -103,74 +144,68 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
       }
     });
 
-    // Charger les publications existantes
-    _loadPublications();
+    // Obtenir la position actuelle au démarrage
+    _getCurrentLocation();
+
+    // Charger les marqueurs existants
+    _loadMarkers();
   }
 
   @override
   void dispose() {
     _zoomAnimationController.dispose();
-    _contentController.dispose();
-    _tagsController.dispose();
     _geoTracker.disconnect();
     _mapController.dispose();
+    _titleController.dispose();
+    _commentController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadPublications() async {
-    setState(() => _isLoadingPublications = true);
+  // Changer de couche de carte
+  void _changeTileLayer(int index) {
+    setState(() => _currentTileIndex = index);
+  }
 
-    try {
-      const String accessToken = 'your_access_token_here';
+  // Basculer le contrôle des couches
+  void _toggleLayerControl() {
+    setState(() => _showLayerControl = !_showLayerControl);
+  }
 
-      final response = await http.get(
-        Uri.parse('http://192.168.1.65:5000/api/publications'),
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-        },
+  // Basculer le contrôle des marqueurs
+  void _toggleMarkerControl() {
+    setState(() => _showMarkerControl = !_showMarkerControl);
+  }
+
+  // Activer le mode placement de marqueur
+  void _startPlacingMarker() {
+    setState(() => _placingMarker = true);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Appuyez sur la carte pour placer un marqueur')),
       );
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        setState(() {
-          _publications = List<Map<String, dynamic>>.from(data['publications'] ?? []);
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur de chargement: $e')),
-        );
-      }
-    } finally {
-      setState(() => _isLoadingPublications = false);
     }
   }
 
-  Future<void> _pickImages() async {
+  // Sélectionner des photos
+  Future<void> _pickPhotos() async {
     try {
-      final List<XFile> images = await _picker.pickMultiImage();
-      if (images.isNotEmpty) {
-        setState(() {
-          _selectedImages.addAll(images.map((xFile) => File(xFile.path)));
-        });
-      }
+      final List<XFile> photos = await _imagePicker.pickMultiImage();
+      setState(() => _selectedPhotos = photos);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur sélection images: $e')),
+          SnackBar(content: Text('Erreur sélection photos: $e')),
         );
       }
     }
   }
 
-  Future<void> _pickVideo() async {
+  // Sélectionner des vidéos
+  Future<void> _pickVideos() async {
     try {
-      final XFile? video = await _picker.pickVideo(source: ImageSource.gallery);
+      final XFile? video = await _imagePicker.pickVideo(source: ImageSource.gallery);
       if (video != null) {
-        setState(() {
-          _selectedVideos.add(File(video.path));
-        });
+        setState(() => _selectedVideos = [video]);
       }
     } catch (e) {
       if (mounted) {
@@ -179,6 +214,99 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
         );
       }
     }
+  }
+
+  // Ajouter un marqueur
+  Future<void> _addMarker() async {
+    if (_newMarkerPosition == null) return;
+
+    try {
+      final userData = await AuthService.getUserData();
+      if (userData == null || userData['accessToken'] == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Veuillez vous connecter')),
+          );
+        }
+        return;
+      }
+
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('http://192.168.1.65:5000/api/markers'),
+      );
+
+      request.headers['Authorization'] = 'Bearer ${userData['accessToken']}';
+
+      request.fields['latitude'] = _newMarkerPosition!.latitude.toString();
+      request.fields['longitude'] = _newMarkerPosition!.longitude.toString();
+      request.fields['title'] = _titleController.text;
+      request.fields['comment'] = _commentController.text;
+      request.fields['color'] = '#${_markerColor.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
+      request.fields['userId'] = userData['_id'];
+
+      // Ajouter les photos
+      for (var photo in _selectedPhotos) {
+        request.files.add(await http.MultipartFile.fromPath('photos', photo.path));
+      }
+
+      // Ajouter les vidéos
+      for (var video in _selectedVideos) {
+        request.files.add(await http.MultipartFile.fromPath('videos', video.path));
+      }
+
+      final response = await request.send();
+      if (response.statusCode == 201) {
+        setState(() {
+          _showAddMarkerModal = false;
+          _placingMarker = false;
+          _titleController.clear();
+          _commentController.clear();
+          _selectedPhotos.clear();
+          _selectedVideos.clear();
+        });
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Marqueur ajouté avec succès')),
+          );
+        }
+        // Recharger les marqueurs après l'ajout
+        await _loadMarkers();
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Erreur lors de l\'ajout du marqueur')),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Erreur: $e')),
+        );
+      }
+    }
+  }
+
+  // Ouvrir la modale d'ajout de marqueur
+  void _openAddMarkerModal(LatLng position) {
+    setState(() {
+      _newMarkerPosition = position;
+      _showAddMarkerModal = true;
+      _placingMarker = false;
+    });
+  }
+
+  // Fermer les modales
+  void _closeModals() {
+    setState(() {
+      _showAddMarkerModal = false;
+      _newMarkerPosition = null;
+      _titleController.clear();
+      _commentController.clear();
+      _selectedPhotos.clear();
+      _selectedVideos.clear();
+    });
   }
 
   Future<void> _getCurrentLocation() async {
@@ -200,13 +328,11 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
           _placeName = 'Position actuelle';
         });
 
-        // Centrer la carte sur la position actuelle si la carte est affichée
-        if (_showMap) {
-          _mapController.move(
-            LatLng(position.latitude, position.longitude),
-            _maxZoom.toDouble(),
-          );
-        }
+        // Centrer la carte sur la position actuelle
+        _mapController.move(
+          LatLng(position.latitude, position.longitude),
+          15.0,
+        );
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -231,8 +357,69 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
     }
   }
 
-  void _showMapPicker() {
-    setState(() => _showMap = true);
+  // Charger les marqueurs depuis le backend
+  Future<void> _loadMarkers() async {
+    try {
+      final userData = await AuthService.getUserData();
+      if (userData == null || userData['accessToken'] == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Veuillez vous connecter')),
+          );
+        }
+        return;
+      }
+
+      final response = await http.get(
+        Uri.parse('http://192.168.1.65:5000/api/markers'),
+        headers: {
+          'Authorization': 'Bearer ${userData['accessToken']}',
+        },
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        final markers = data['markers'] as List<dynamic>;
+
+        setState(() {
+          _customMarkers.clear();
+          _customMarkers.addAll(markers.map((marker) => {
+            '_id': marker['_id'],
+            'latitude': marker['latitude'],
+            'longitude': marker['longitude'],
+            'title': marker['title'],
+            'comment': marker['comment'],
+            'color': marker['color'],
+            'photos': marker['photos'] is List ? marker['photos'] : (marker['photos'] != null ? [marker['photos']] : []),
+            'videos': marker['videos'] is List ? marker['videos'] : (marker['videos'] != null ? [marker['videos']] : []),
+            'userId': marker['userId'],
+          }));
+        });
+
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('${markers.length} marqueur(s) chargé(s)')),
+          );
+        }
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Erreur lors du chargement des marqueurs')),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Erreur chargement marqueurs: $e')),
+        );
+      }
+    }
+  }
+
+  // Méthode publique pour rafraîchir les marqueurs (appelable depuis l'extérieur)
+  Future<void> refreshMarkers() async {
+    await _loadMarkers();
   }
 
   // Activer/Désactiver le suivi en temps réel
@@ -280,463 +467,10 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
     });
   }
 
-  Future<void> _publishPost() async {
-    if (_contentController.text.trim().isEmpty && _selectedImages.isEmpty && _selectedVideos.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Veuillez ajouter du contenu, une image ou une vidéo')),
-        );
-      }
-      return;
-    }
-
-    setState(() => _isLoading = true);
-
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      // Créer la requête multipart
-      var request = http.MultipartRequest(
-        'POST',
-        Uri.parse('http://192.168.1.65:5000/api/publications'),
-      );
-
-      request.headers['Authorization'] = 'Bearer $accessToken';
-
-      // Ajouter les champs texte
-      request.fields['content'] = _contentController.text.trim();
-      request.fields['type'] = _selectedImages.isNotEmpty ? 'photo' : _selectedVideos.isNotEmpty ? 'video' : 'text';
-      request.fields['category'] = _selectedCategory;
-      request.fields['visibility'] = _selectedVisibility;
-
-      // Ajouter les tags
-      if (_tagsController.text.trim().isNotEmpty) {
-        request.fields['tags'] = _tagsController.text.trim();
-      }
-
-      // Ajouter la géolocalisation
-      if (_currentPosition != null) {
-        request.fields['latitude'] = _currentPosition!.latitude.toString();
-        request.fields['longitude'] = _currentPosition!.longitude.toString();
-        if (_currentAddress != null) request.fields['address'] = _currentAddress!;
-        if (_placeName != null) request.fields['placeName'] = _placeName!;
-      }
-
-      // Ajouter les images
-      for (int i = 0; i < _selectedImages.length; i++) {
-        final file = _selectedImages[i];
-        request.files.add(await http.MultipartFile.fromPath(
-          'media',
-          file.path,
-          filename: 'image_$i.jpg',
-        ));
-      }
-
-      // Ajouter les vidéos
-      for (int i = 0; i < _selectedVideos.length; i++) {
-        final file = _selectedVideos[i];
-        request.files.add(await http.MultipartFile.fromPath(
-          'media',
-          file.path,
-          filename: 'video_$i.mp4',
-        ));
-      }
-
-      var response = await request.send();
-      var responseData = await response.stream.bytesToString();
-      var data = jsonDecode(responseData);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Publication créée avec succès !')),
-          );
-          _clearForm();
-          _loadPublications(); // Recharger les publications
-        }
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(data['message'] ?? 'Erreur lors de la publication')),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur de connexion: $e')),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
-    }
-  }
-
-  void _clearForm() {
-    _contentController.clear();
-    _tagsController.clear();
-    _selectedImages.clear();
-    _selectedVideos.clear();
-    _currentPosition = null;
-    _currentAddress = null;
-    _placeName = null;
-    _selectedCategory = 'Général';
-    _selectedVisibility = 'public';
-  }
-
-  Future<void> _deletePublication(String publicationId) async {
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      final response = await http.delete(
-        Uri.parse('http://192.168.1.65:5000/api/publications/$publicationId'),
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-        },
-      );
-
-      if (response.statusCode == 200) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Publication supprimée')),
-          );
-          _loadPublications();
-        }
-      } else {
-        final data = jsonDecode(response.body);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(data['message'] ?? 'Erreur lors de la suppression')),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur de connexion: $e')),
-        );
-      }
-    }
-  }
-
-  Future<List<File>> _pickImagesForEdit() async {
-    try {
-      final List<XFile> images = await _picker.pickMultiImage();
-      return images.map((xFile) => File(xFile.path)).toList();
-    } catch (e) {
-      return [];
-    }
-  }
-
-  Future<File?> _pickVideoForEdit() async {
-    try {
-      final XFile? video = await _picker.pickVideo(source: ImageSource.gallery);
-      return video != null ? File(video.path) : null;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  Future<Map<String, dynamic>?> _getLocationForEdit() async {
-    try {
-      final permission = await Permission.location.request();
-
-      if (permission.isGranted) {
-        final position = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.high,
-        );
-
-        return {
-          'position': position,
-          'address': 'Lat: ${position.latitude.toStringAsFixed(6)}, Lng: ${position.longitude.toStringAsFixed(6)}',
-          'placeName': 'Position actuelle',
-        };
-      }
-      return null;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  Future<void> _editPublication(Map<String, dynamic> publication) async {
-    final TextEditingController contentController = TextEditingController(text: publication['content'] ?? '');
-
-    // Pré-remplir les médias existants
-    List<File> selectedImages = [];
-    List<File> selectedVideos = [];
-
-    // Pour simplifier, on ne pré-remplit pas les médias existants pour cette implémentation
-    // Dans une vraie implémentation, il faudrait récupérer les fichiers depuis les URLs
-
-    Position? selectedLocation = publication['location'] != null
-        ? Position(
-            latitude: publication['location']['coordinates'][1],
-            longitude: publication['location']['coordinates'][0],
-            timestamp: DateTime.now(),
-            accuracy: 0,
-            altitude: 0,
-            heading: 0,
-            speed: 0,
-            speedAccuracy: 0,
-            altitudeAccuracy: 0,
-            headingAccuracy: 0,
-          )
-        : null;
-    String? selectedAddress = publication['location']?['address'];
-    String? selectedPlaceName = publication['location']?['placeName'];
-
-    await showDialog(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => AlertDialog(
-          title: const Text('Modifier la publication'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: contentController,
-                  decoration: const InputDecoration(
-                    labelText: 'Contenu',
-                    border: OutlineInputBorder(),
-                  ),
-                  maxLines: 3,
-                ),
-                const SizedBox(height: 16),
-                // Médias sélectionnés
-                if (selectedImages.isNotEmpty || selectedVideos.isNotEmpty)
-                  SizedBox(
-                    height: 100,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      children: [
-                        ...selectedImages.map((image) => Row(
-                          children: [
-                            Container(
-                              width: 80,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(8),
-                                image: DecorationImage(
-                                  image: FileImage(image),
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                              child: IconButton(
-                                icon: const Icon(Icons.close, color: Colors.white),
-                                onPressed: () {
-                                  setState(() => selectedImages.remove(image));
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                        )),
-                        ...selectedVideos.map((video) => Row(
-                          children: [
-                            Container(
-                              width: 80,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(8),
-                                color: Colors.grey.shade300,
-                              ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(Icons.videocam, color: Colors.grey),
-                                  IconButton(
-                                    icon: const Icon(Icons.close, size: 16),
-                                    onPressed: () {
-                                      setState(() => selectedVideos.remove(video));
-                                    },
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                        )),
-                      ],
-                    ),
-                  ),
-                const SizedBox(height: 16),
-                // Localisation
-                if (selectedLocation != null)
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.green.shade50,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.location_on, color: Colors.green),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            selectedPlaceName ?? selectedAddress ?? 'Position sélectionnée',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close, size: 16),
-                          onPressed: () {
-                            setState(() {
-                              selectedLocation = null;
-                              selectedAddress = null;
-                              selectedPlaceName = null;
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final result = await _pickImagesForEdit();
-                          if (result.isNotEmpty && mounted) {
-                            setState(() {
-                              selectedImages.addAll(result);
-                            });
-                          }
-                        },
-                        icon: const Icon(Icons.image),
-                        label: const Text('Images'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final result = await _pickVideoForEdit();
-                          if (result != null && mounted) {
-                            setState(() {
-                              selectedVideos.add(result);
-                            });
-                          }
-                        },
-                        icon: const Icon(Icons.videocam),
-                        label: const Text('Vidéo'),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    final result = await _getLocationForEdit();
-                    if (result != null && mounted) {
-                      setState(() {
-                        selectedLocation = result['position'];
-                        selectedAddress = result['address'];
-                        selectedPlaceName = result['placeName'];
-                      });
-                    }
-                  },
-                  icon: const Icon(Icons.location_on),
-                  label: const Text('Localisation'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Annuler'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final result = await _updatePublication(
-                  publication['_id'],
-                  contentController.text,
-                  selectedImages,
-                  selectedVideos,
-                  selectedLocation,
-                  selectedAddress,
-                  selectedPlaceName,
-                );
-
-                // Utiliser addPostFrameCallback pour éviter les avertissements use_build_context_synchronously
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (!mounted) return;
-
-                  if (result == 'success') {
-                    Navigator.of(context).pop();
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Publication modifiée')),
-                    );
-                  } else {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(result == 'error' ? 'Erreur lors de la modification' : 'Erreur de connexion')),
-                    );
-                  }
-                });
-              },
-              child: const Text('Modifier'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<String> _updatePublication(
-    String publicationId,
-    String content,
-    List<File> images,
-    List<File> videos,
-    Position? location,
-    String? address,
-    String? placeName,
-  ) async {
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      var request = http.MultipartRequest(
-        'PUT',
-        Uri.parse('http://192.168.1.65:5000/api/publications/$publicationId'),
-      );
-
-      request.headers['Authorization'] = 'Bearer $accessToken';
-      request.fields['content'] = content;
-
-      if (location != null) {
-        request.fields['latitude'] = location.latitude.toString();
-        request.fields['longitude'] = location.longitude.toString();
-        if (address != null) request.fields['address'] = address;
-        if (placeName != null) request.fields['placeName'] = placeName;
-      }
-
-      // Ajouter les images
-      for (var image in images) {
-        request.files.add(await http.MultipartFile.fromPath('media', image.path));
-      }
-
-      // Ajouter les vidéos
-      for (var video in videos) {
-        request.files.add(await http.MultipartFile.fromPath('media', video.path));
-      }
-
-      final response = await request.send();
-
-      if (response.statusCode == 200) {
-        _loadPublications(); // Recharger pour mettre à jour la liste
-        return 'success';
-      } else {
-        return 'error';
-      }
-    } catch (e) {
-      return 'network_error';
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
+    final subdomains = (_tileLayers[_currentTileIndex]['subdomains'] as String?)?.split('') ?? [];
+
     return Scaffold(
       body: PatternedBackground(
         child: Container(
@@ -752,965 +486,758 @@ class CreatePageState extends State<CreatePage> with SingleTickerProviderStateMi
             ),
           ),
           child: SafeArea(
-              child: Column(
-                children: [
-                    // Header
-                    Container(
-                      padding: const EdgeInsets.all(20),
-                      child: Row(
-                        children: [
-                          IconButton(
-                            onPressed: () => Navigator.of(context).pop(),
-                            icon: const Icon(Icons.arrow_back),
-                            color: Colors.blue.shade900,
-                          ),
-                          const SizedBox(width: 16),
-                          Text(
-                            'Publications',
-                            style: TextStyle(
-                              fontSize: 24,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.blue.shade900,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    // Content
-                    Expanded(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.symmetric(horizontal: 20),
-                        child: Column(
-                          children: [
-                            // Formulaire de création
-                            Container(
-                              padding: const EdgeInsets.all(20),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(16),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.05),
-                                    blurRadius: 10,
-                                    offset: const Offset(0, 5),
-                                  ),
-                                ],
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  // Text input
-                                  TextField(
-                                    controller: _contentController,
-                                    maxLines: 4,
-                                    decoration: InputDecoration(
-                                      hintText: 'Écrivez votre publication...',
-                                      border: InputBorder.none,
-                                      hintStyle: TextStyle(color: Colors.grey.shade400),
-                                    ),
-                                  ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Tags input
-                                  TextField(
-                                    controller: _tagsController,
-                                    decoration: InputDecoration(
-                                      hintText: 'Tags (séparés par des virgules)...',
-                                      prefixIcon: const Icon(Icons.tag),
-                                      border: InputBorder.none,
-                                      hintStyle: TextStyle(color: Colors.grey.shade400),
-                                    ),
-                                  ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Catégorie et visibilité
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: DropdownButtonFormField<String>(
-                                          initialValue: _selectedCategory,
-                                          decoration: const InputDecoration(
-                                            labelText: 'Catégorie',
-                                            border: OutlineInputBorder(),
-                                          ),
-                                          items: _categories.map((category) {
-                                            return DropdownMenuItem(
-                                              value: category,
-                                              child: Text(category),
-                                            );
-                                          }).toList(),
-                                          onChanged: (value) {
-                                            setState(() => _selectedCategory = value!);
-                                          },
-                                        ),
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: DropdownButtonFormField<String>(
-                                          initialValue: _selectedVisibility,
-                                          decoration: const InputDecoration(
-                                            labelText: 'Visibilité',
-                                            border: OutlineInputBorder(),
-                                          ),
-                                          items: _visibilities.map((visibility) {
-                                            return DropdownMenuItem(
-                                              value: visibility,
-                                              child: Text(visibility),
-                                            );
-                                          }).toList(),
-                                          onChanged: (value) {
-                                            setState(() => _selectedVisibility = value!);
-                                          },
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Médias sélectionnés
-                                  ...(_selectedImages.isNotEmpty || _selectedVideos.isNotEmpty
-                                      ? [
-                                          SizedBox(
-                                            height: 100,
-                                            child: ListView(
-                                              scrollDirection: Axis.horizontal,
-                                              children: [
-                                                ..._selectedImages.map((image) => Row(
-                                                  children: [
-                                                    Container(
-                                                      width: 80,
-                                                      decoration: BoxDecoration(
-                                                        borderRadius: BorderRadius.circular(8),
-                                                        image: DecorationImage(
-                                                          image: FileImage(image),
-                                                          fit: BoxFit.cover,
-                                                        ),
-                                                      ),
-                                                      child: IconButton(
-                                                        icon: const Icon(Icons.close, color: Colors.white),
-                                                        onPressed: () {
-                                                          setState(() => _selectedImages.remove(image));
-                                                        },
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                  ],
-                                                )),
-                                                ..._selectedVideos.map((video) => Row(
-                                                  children: [
-                                                    Container(
-                                                      width: 80,
-                                                      decoration: BoxDecoration(
-                                                        borderRadius: BorderRadius.circular(8),
-                                                        color: Colors.grey.shade300,
-                                                      ),
-                                                      child: Column(
-                                                        mainAxisAlignment: MainAxisAlignment.center,
-                                                        children: [
-                                                          const Icon(Icons.videocam, color: Colors.grey),
-                                                          IconButton(
-                                                            icon: const Icon(Icons.close, size: 16),
-                                                            onPressed: () {
-                                                              setState(() => _selectedVideos.remove(video));
-                                                            },
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                  ],
-                                                )),
-                                              ],
-                                            ),
-                                          ),
-                                        ]
-                                      : []),
-
-                                  const SizedBox(height: 16),
-
-                                  // Localisation
-                                  ...(_currentPosition != null
-                                      ? [
-                                          Container(
-                                            padding: const EdgeInsets.all(12),
-                                            decoration: BoxDecoration(
-                                              color: Colors.green.shade50,
-                                              borderRadius: BorderRadius.circular(8),
-                                              border: Border.all(color: Colors.green.shade200),
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                const Icon(Icons.location_on, color: Colors.green),
-                                                const SizedBox(width: 8),
-                                                Expanded(
-                                                  child: Text(
-                                                    _currentAddress ?? 'Position actuelle',
-                                                    style: const TextStyle(fontSize: 12),
-                                                  ),
-                                                ),
-                                                IconButton(
-                                                  icon: const Icon(Icons.close, size: 16),
-                                                  onPressed: () {
-                                                    setState(() {
-                                                      _currentPosition = null;
-                                                      _currentAddress = null;
-                                                      _placeName = null;
-                                                    });
-                                                  },
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ]
-                                      : []),
-
-                                  const SizedBox(height: 16),
-
-                                  // Carte OpenStreetMap avec flutter_map
-                                  ...(_showMap
-                                      ? [
-                                          Stack(
-                                            children: [
-                                              Container(
-                                                height: 400,
-                                                decoration: BoxDecoration(
-                                                  borderRadius: BorderRadius.circular(8),
-                                                  border: Border.all(color: Colors.grey.shade300),
-                                                ),
-                                                child: ClipRRect(
-                                                  borderRadius: BorderRadius.circular(8),
-                                                  child: MouseRegion(
-                                                    onEnter: (_) => _zoomAnimationController.forward(),
-                                                    onExit: (_) => _zoomAnimationController.reverse(),
-                                                    child: ScaleTransition(
-                                                      scale: _zoomAnimation,
-                                                      child: FlutterMap(
-                                                        mapController: _mapController,
-                                                        options: MapOptions(
-                                                          initialCenter: LatLng(
-                                                            _currentPosition?.latitude ?? 48.8566,
-                                                            _currentPosition?.longitude ?? 2.3522,
-                                                          ),
-                                                          initialZoom: 13.0,
-                                                          maxZoom: _maxZoom.toDouble(),
-                                                          onTap: (tapPosition, point) {
-                                                            setState(() {
-                                                              _currentPosition = Position(
-                                                                latitude: point.latitude,
-                                                                longitude: point.longitude,
-                                                                timestamp: DateTime.now(),
-                                                                accuracy: 0,
-                                                                altitude: 0,
-                                                                heading: 0,
-                                                                speed: 0,
-                                                                speedAccuracy: 0,
-                                                                altitudeAccuracy: 0,
-                                                                headingAccuracy: 0,
-                                                              );
-                                                              _currentAddress = 'Lat: ${point.latitude.toStringAsFixed(6)}, Lng: ${point.longitude.toStringAsFixed(6)}';
-                                                              _placeName = 'Position sélectionnée';
-                                                            });
-                                                          },
-                                                        ),
-                                                        children: [
-                                                          TileLayer(
-                                                            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                                                            userAgentPackageName: 'com.example.one8',
-                                                            maxZoom: _maxZoom.toDouble(),
-                                                            maxNativeZoom: _hdEnabled ? 22 : 19,
-                                                            tileSize: 256,
-                                                            retinaMode: _hdEnabled,
-                                                            keepBuffer: 2,
-                                                          ),
-                                                          // Marqueurs des autres utilisateurs (suivi temps réel)
-                                                          if (_usersPositions.isNotEmpty)
-                                                            MarkerLayer(
-                                                              markers: _usersPositions.map((user) {
-                                                                return Marker(
-                                                                  point: LatLng(
-                                                                    user['latitude'],
-                                                                    user['longitude'],
-                                                                  ),
-                                                                  width: 80,
-                                                                  height: 80,
-                                                                  child: Column(
-                                                                    children: [
-                                                                      const Icon(
-                                                                        Icons.person_pin_circle,
-                                                                        color: Colors.blue,
-                                                                        size: 35,
-                                                                      ),
-                                                                      Container(
-                                                                        padding: const EdgeInsets.symmetric(
-                                                                          horizontal: 4,
-                                                                          vertical: 2,
-                                                                        ),
-                                                                        decoration: BoxDecoration(
-                                                                          color: Colors.white,
-                                                                          borderRadius: BorderRadius.circular(4),
-                                                                        ),
-                                                                        child: Text(
-                                                                          user['name'] ?? 'User',
-                                                                          style: const TextStyle(
-                                                                            fontSize: 10,
-                                                                            fontWeight: FontWeight.bold,
-                                                                          ),
-                                                                        ),
-                                                                      ),
-                                                                    ],
-                                                                  ),
-                                                                );
-                                                              }).toList(),
-                                                            ),
-                                                          // Marqueur de position actuelle
-                                                          if (_currentPosition != null)
-                                                            MarkerLayer(
-                                                              markers: [
-                                                                Marker(
-                                                                  point: LatLng(
-                                                                    _currentPosition!.latitude,
-                                                                    _currentPosition!.longitude,
-                                                                  ),
-                                                                  width: 80,
-                                                                  height: 80,
-                                                                  child: Column(
-                                                                    children: [
-                                                                      const Icon(
-                                                                        Icons.location_on,
-                                                                        color: Colors.red,
-                                                                        size: 40,
-                                                                      ),
-                                                                      Container(
-                                                                        padding: const EdgeInsets.symmetric(
-                                                                          horizontal: 4,
-                                                                          vertical: 2,
-                                                                        ),
-                                                                        decoration: BoxDecoration(
-                                                                          color: Colors.white,
-                                                                          borderRadius: BorderRadius.circular(4),
-                                                                        ),
-                                                                        child: const Text(
-                                                                          'Vous',
-                                                                          style: TextStyle(
-                                                                            fontSize: 10,
-                                                                            fontWeight: FontWeight.bold,
-                                                                            color: Colors.red,
-                                                                          ),
-                                                                        ),
-                                                                      ),
-                                                                    ],
-                                                                  ),
-                                                                ),
-                                                              ],
-                                                            ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                              // Panneau de paramètres avancés
-                                              if (_showAdvancedMapSettings)
-                                                Positioned(
-                                                  top: 10,
-                                                  left: 10,
-                                                  child: Container(
-                                                    padding: const EdgeInsets.all(12),
-                                                    decoration: BoxDecoration(
-                                                      color: Colors.white,
-                                                      borderRadius: BorderRadius.circular(8),
-                                                      boxShadow: [
-                                                        BoxShadow(
-                                                          color: Colors.black.withValues(alpha: 0.2),
-                                                          blurRadius: 6,
-                                                        ),
-                                                      ],
-                                                    ),
-                                                    child: Column(
-                                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                                      mainAxisSize: MainAxisSize.min,
-                                                      children: [
-                                                        const Text(
-                                                          'Paramètres carte',
-                                                          style: TextStyle(
-                                                            fontWeight: FontWeight.bold,
-                                                            fontSize: 14,
-                                                          ),
-                                                        ),
-                                                        const SizedBox(height: 8),
-                                                        Row(
-                                                          children: [
-                                                            Checkbox(
-                                                              value: _hdEnabled,
-                                                              onChanged: (val) => _toggleHD(),
-                                                            ),
-                                                            const Text('Mode HD'),
-                                                          ],
-                                                        ),
-                                                        const SizedBox(height: 8),
-                                                        Row(
-                                                          children: [
-                                                            const Text('Zoom max: '),
-                                                            SizedBox(
-                                                              width: 60,
-                                                              child: TextField(
-                                                                keyboardType: TextInputType.number,
-                                                                decoration: const InputDecoration(
-                                                                  isDense: true,
-                                                                  contentPadding: EdgeInsets.all(8),
-                                                                ),
-                                                                controller: TextEditingController(
-                                                                  text: _maxZoom.toString(),
-                                                                ),
-                                                                onSubmitted: (value) {
-                                                                  final zoom = int.tryParse(value);
-                                                                  if (zoom != null && zoom >= 1 && zoom <= 24) {
-                                                                    setState(() => _maxZoom = zoom);
-                                                                  }
-                                                                },
-                                                              ),
-                                                            ),
-                                                          ],
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ),
-                                              // Boutons de contrôle
-                                              Positioned(
-                                                top: 10,
-                                                right: 10,
-                                                child: Column(
-                                                  children: [
-                                                    // Bouton paramètres
-                                                    FloatingActionButton.small(
-                                                      heroTag: 'settings',
-                                                      onPressed: _toggleAdvancedMapSettings,
-                                                      backgroundColor: Colors.white,
-                                                      child: Icon(
-                                                        _showAdvancedMapSettings ? Icons.close : Icons.settings,
-                                                        color: Colors.blue,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 8),
-                                                    // Bouton suivi temps réel
-                                                    FloatingActionButton.small(
-                                                      heroTag: 'tracking',
-                                                      onPressed: _toggleRealTimeTracking,
-                                                      backgroundColor: _isTrackingEnabled ? Colors.green : Colors.white,
-                                                      child: Icon(
-                                                        _isTrackingEnabled ? Icons.gps_fixed : Icons.gps_not_fixed,
-                                                        color: _isTrackingEnabled ? Colors.white : Colors.blue,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 8),
-                                                    // Bouton centrer sur ma position
-                                                    FloatingActionButton.small(
-                                                      heroTag: 'center',
-                                                      onPressed: () async {
-                                                        if (_currentPosition != null) {
-                                                          _mapController.move(
-                                                            LatLng(
-                                                              _currentPosition!.latitude,
-                                                              _currentPosition!.longitude,
-                                                            ),
-                                                            15.0,
-                                                          );
-                                                        } else {
-                                                          await _getCurrentLocation();
-                                                        }
-                                                      },
-                                                      backgroundColor: Colors.white,
-                                                      child: const Icon(Icons.my_location, color: Colors.blue),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ]
-                                      : []),
-                                ],
-                              ),
-                            ),
-
-                            const SizedBox(height: 20),
-
-                            // Options
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: _buildOptionButton(
-                                    Icons.image,
-                                    'Photo',
-                                    Colors.purple,
-                                    _pickImages,
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: _buildOptionButton(
-                                    Icons.videocam,
-                                    'Vidéo',
-                                    Colors.red,
-                                    _pickVideo,
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: _buildOptionButton(
-                                    _isLocationLoading ? Icons.location_searching : Icons.location_on,
-                                    'Lieu',
-                                    Colors.green,
-                                    _isLocationLoading ? null : _getCurrentLocation,
-                                  ),
-                                ),
-                              ],
-                            ),
-
-                            const SizedBox(height: 20),
-
-                            // Bouton carte
-                            SizedBox(
-                              width: double.infinity,
-                              child: OutlinedButton.icon(
-                                onPressed: _showMapPicker,
-                                icon: const Icon(Icons.map),
-                                label: const Text('Choisir sur la carte'),
-                                style: OutlinedButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                  side: BorderSide(color: Colors.blue.shade300),
-                                ),
-                              ),
-                            ),
-
-                            const SizedBox(height: 30),
-
-                            // Publish button
-                            SizedBox(
-                              width: double.infinity,
-                              child: ElevatedButton(
-                                onPressed: _isLoading ? null : _publishPost,
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.blue,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(vertical: 16),
-                                ),
-                                child: _isLoading
-                                    ? const CircularProgressIndicator(color: Colors.white)
-                                    : const Text(
-                                        'Publier',
-                                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                                      ),
-                              ),
-                            ),
-
-                            const SizedBox(height: 30),
-
-                            // Liste des publications
-                            ...(_isLoadingPublications
-                                ? [const Center(child: CircularProgressIndicator())]
-                                : _publications.isEmpty
-                                    ? [
-                                        const Center(
-                                          child: Padding(
-                                            padding: EdgeInsets.all(40),
-                                            child: Text(
-                                              'Aucune publication pour le moment',
-                                              style: TextStyle(color: Colors.grey),
-                                            ),
-                                          ),
-                                        ),
-                                      ]
-                                    : _publications.map((publication) => _buildPublicationCard(publication)).toList()),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              )
-        ),
-      )
-    );
-  }
-
-  Widget _buildOptionButton(IconData icon, String label, Color color, VoidCallback? onPressed) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: InkWell(
-        onTap: onPressed,
-        borderRadius: BorderRadius.circular(12),
-        child: Column(
-          children: [
-            Icon(icon, color: color, size: 24),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.grey.shade700,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPublicationCard(Map<String, dynamic> publication) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 16),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Header avec actions
-            Row(
+            child: Column(
               children: [
-                CircleAvatar(
-                  backgroundImage: publication['userId']?['profileImage'] != null
-                      ? NetworkImage(publication['userId']['profileImage'])
-                      : null,
-                  child: publication['userId']?['profileImage'] == null
-                      ? Text((publication['userId']?['name'] ?? 'U')[0].toUpperCase())
-                      : null,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                // Header
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  child: Row(
                     children: [
-                      Text(
-                        publication['userId']?['name'] ?? 'Utilisateur',
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      IconButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.gps_fixed),
+                        color: Colors.blue.shade900,
                       ),
+                      const SizedBox(width: 16),
                       Text(
-                        _formatDate(publication['createdAt']),
-                        style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                        'GPS',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.blue.shade900,
+                        ),
                       ),
                     ],
                   ),
                 ),
-                PopupMenuButton<String>(
-                  onSelected: (value) {
-                    if (value == 'edit') {
-                      _editPublication(publication);
-                    } else if (value == 'delete') {
-                      _deletePublication(publication['_id']);
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    const PopupMenuItem(value: 'edit', child: Text('Modifier')),
-                    const PopupMenuItem(value: 'delete', child: Text('Supprimer')),
-                  ],
-                ),
-              ],
-            ),
 
-            const SizedBox(height: 12),
-
-            // Contenu
-            Text(publication['content'] ?? ''),
-
-            const SizedBox(height: 12),
-
-            // Médias
-            ...(publication['media'] != null && (publication['media'] as List).isNotEmpty
-                ? [
-                    SizedBox(
-                      height: 200,
-                      child: ListView(
-                        scrollDirection: Axis.horizontal,
-                        children: (publication['media'] as List).map<Widget>((media) {
-                          final mediaData = media as Map<String, dynamic>;
-                          return Row(
-                            children: [
-                              Container(
-                                width: 200,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(8),
-                                  image: mediaData['type'] == 'image'
-                                      ? DecorationImage(
-                                          image: NetworkImage(mediaData['url']),
-                                          fit: BoxFit.cover,
-                                        )
-                                      : null,
+                // Content - Carte complète
+                Expanded(
+                  child: Stack(
+                    children: [
+                      Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.grey.shade300),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: MouseRegion(
+                            onEnter: (_) => _zoomAnimationController.forward(),
+                            onExit: (_) => _zoomAnimationController.reverse(),
+                            child: ScaleTransition(
+                              scale: _zoomAnimation,
+                              child: FlutterMap(
+                                mapController: _mapController,
+                                options: MapOptions(
+                                  initialCenter: LatLng(
+                                    _currentPosition?.latitude ?? 48.8566,
+                                    _currentPosition?.longitude ?? 2.3522,
+                                  ),
+                                  initialZoom: 13.0,
+                                  maxZoom: _maxZoom.toDouble(),
+                                  onTap: (tapPosition, point) {
+                                    if (_placingMarker) {
+                                      _openAddMarkerModal(point);
+                                    } else {
+                                      setState(() {
+                                        _currentPosition = Position(
+                                          latitude: point.latitude,
+                                          longitude: point.longitude,
+                                          timestamp: DateTime.now(),
+                                          accuracy: 0,
+                                          altitude: 0,
+                                          heading: 0,
+                                          speed: 0,
+                                          speedAccuracy: 0,
+                                          altitudeAccuracy: 0.0,
+                                          headingAccuracy: 0.0,
+                                        );
+                                        _currentAddress = 'Lat: ${point.latitude.toStringAsFixed(6)}, Lng: ${point.longitude.toStringAsFixed(6)}';
+                                        _placeName = 'Position sélectionnée';
+                                      });
+                                    }
+                                  },
                                 ),
-                                child: mediaData['type'] == 'video'
-                                    ? const Center(child: Icon(Icons.videocam, size: 48, color: Colors.white))
-                                    : null,
+                                children: [
+                                  TileLayer(
+                                    urlTemplate: _tileLayers[_currentTileIndex]['url'],
+                                    userAgentPackageName: 'com.example.one8',
+                                    maxZoom: _maxZoom.toDouble(),
+                                    maxNativeZoom: _hdEnabled ? 22 : 19,
+                                    tileSize: 256,
+                                    retinaMode: _hdEnabled,
+                                    keepBuffer: 2,
+                                    subdomains: subdomains,
+                                  ),
+                                  // Marqueurs des autres utilisateurs (suivi temps réel)
+                                  if (_usersPositions.isNotEmpty)
+                                    MarkerLayer(
+                                      markers: _usersPositions.map((user) {
+                                        return Marker(
+                                          point: LatLng(
+                                            user['latitude'],
+                                            user['longitude'],
+                                          ),
+                                          width: 80,
+                                          height: 80,
+                                          child: Column(
+                                            children: [
+                                              const Icon(
+                                                Icons.person_pin_circle,
+                                                color: Colors.blue,
+                                                size: 35,
+                                              ),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 4,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white,
+                                                  borderRadius: BorderRadius.circular(4),
+                                                ),
+                                                child: Text(
+                                                  user['name'] ?? 'User',
+                                                  style: const TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.bold,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                      }).toList(),
+                                    ),
+                                  // Marqueurs personnalisés
+                                  if (_customMarkers.isNotEmpty)
+                                    MarkerLayer(
+                                      markers: _customMarkers.map((marker) {
+                                        return Marker(
+                                          point: LatLng(marker['latitude'], marker['longitude']),
+                                          width: 80,
+                                          height: 80,
+                                          child: GestureDetector(
+                                            onTap: () {
+                                              // Afficher un popup ou une boîte de dialogue
+                                              showDialog(
+                                                context: context,
+                                                builder: (context) => AlertDialog(
+                                                  title: Text(marker['title'] ?? 'Sans titre'),
+                                                  content: SingleChildScrollView(
+                                                    child: Column(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        if (marker['comment']?.isNotEmpty ?? false)
+                                                          Text(marker['comment']),
+                                                        if (marker['photos']?.isNotEmpty ?? false) ...[
+                                                          const SizedBox(height: 10),
+                                                          const Text('Photos:', style: TextStyle(fontWeight: FontWeight.bold)),
+                                                          SizedBox(
+                                                            height: 100,
+                                                            child: ListView.builder(
+                                                              scrollDirection: Axis.horizontal,
+                                                              itemCount: marker['photos'].length,
+                                                              itemBuilder: (context, index) {
+                                                                return Padding(
+                                                                  padding: const EdgeInsets.only(right: 8),
+                                                                  child: Image.network(
+                                                                    marker['photos'][index],
+                                                                    width: 80,
+                                                                    height: 80,
+                                                                    fit: BoxFit.cover,
+                                                                    errorBuilder: (context, error, stackTrace) {
+                                                                      return Container(
+                                                                        width: 80,
+                                                                        height: 80,
+                                                                        color: Colors.grey,
+                                                                        child: const Icon(Icons.broken_image),
+                                                                      );
+                                                                    },
+                                                                  ),
+                                                                );
+                                                              },
+                                                            ),
+                                                          ),
+                                                        ],
+                                                        if (marker['videos']?.isNotEmpty ?? false) ...[
+                                                          const SizedBox(height: 10),
+                                                          const Text('Vidéos:', style: TextStyle(fontWeight: FontWeight.bold)),
+                                                          SizedBox(
+                                                            height: 100,
+                                                            child: ListView.builder(
+                                                              scrollDirection: Axis.horizontal,
+                                                              itemCount: marker['videos'].length,
+                                                              itemBuilder: (context, index) {
+                                                                return Padding(
+                                                                  padding: const EdgeInsets.only(right: 8),
+                                                                  child: Container(
+                                                                    width: 80,
+                                                                    height: 80,
+                                                                    decoration: BoxDecoration(
+                                                                      color: Colors.black,
+                                                                      borderRadius: BorderRadius.circular(8),
+                                                                    ),
+                                                                    child: const Icon(
+                                                                      Icons.play_circle_fill,
+                                                                      color: Colors.white,
+                                                                      size: 40,
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              },
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  actions: [
+                                                    TextButton(
+                                                      onPressed: () => Navigator.of(context).pop(),
+                                                      child: const Text('Fermer'),
+                                                    ),
+                                                  ],
+                                                ),
+                                              );
+                                            },
+                                            child: Column(
+                                              children: [
+                                                Icon(
+                                                  Icons.location_pin,
+                                                  color: Color(int.parse(marker['color'].replaceAll('#', '0xff'))),
+                                                  size: 35,
+                                                ),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 4,
+                                                    vertical: 2,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.white,
+                                                    borderRadius: BorderRadius.circular(4),
+                                                  ),
+                                                  child: Text(
+                                                    marker['title'] ?? 'Marker',
+                                                    style: const TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      }).toList(),
+                                    ),
+                                  // Marqueur de position actuelle
+                                  if (_currentPosition != null)
+                                    MarkerLayer(
+                                      markers: [
+                                        Marker(
+                                          point: LatLng(
+                                            _currentPosition!.latitude,
+                                            _currentPosition!.longitude,
+                                          ),
+                                          width: 80,
+                                          height: 80,
+                                          child: Column(
+                                            children: [
+                                              const Icon(
+                                                Icons.location_on,
+                                                color: Colors.red,
+                                                size: 40,
+                                              ),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 4,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white,
+                                                  borderRadius: BorderRadius.circular(4),
+                                                ),
+                                                child: const Text(
+                                                  'Vous',
+                                                  style: TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Colors.red,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                ],
                               ),
-                              const SizedBox(width: 8),
-                            ],
-                          );
-                        }).toList(),
-                      ),
-                    ),
-                  ]
-                : []),
-
-            const SizedBox(height: 12),
-
-            // Localisation
-            ...(publication['location'] != null
-                ? [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.green.shade50,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.location_on, size: 16, color: Colors.green),
-                          const SizedBox(width: 4),
-                          Text(
-                            publication['location']['placeName'] ?? publication['location']['address'] ?? 'Lieu',
-                            style: const TextStyle(fontSize: 12),
+                            ),
                           ),
-                        ],
-                      ),
-                    ),
-                  ]
-                : []),
-
-            // Actions
-            Row(
-              children: [
-                IconButton(
-                  icon: const Icon(Icons.thumb_up_outlined, size: 20),
-                  onPressed: () => _likePublication(publication['_id']),
-                ),
-                Text('${(publication['likes'] as List?)?.length ?? 0}'),
-                const SizedBox(width: 16),
-                IconButton(
-                  icon: const Icon(Icons.comment_outlined, size: 20),
-                  onPressed: () => _showComments(publication['_id']),
-                ),
-                Text('${(publication['comments'] as List?)?.length ?? 0}'),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _likePublication(String publicationId) async {
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      final response = await http.post(
-        Uri.parse('http://192.168.1.65:5000/api/publications/$publicationId/like'),
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-        },
-      );
-
-      if (response.statusCode == 200) {
-        _loadPublications(); // Recharger pour mettre à jour les likes
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur: $e')),
-        );
-      }
-    }
-  }
-
-  Future<List<Map<String, dynamic>>> _loadComments(String publicationId) async {
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      final response = await http.get(
-        Uri.parse('http://192.168.1.65:5000/api/publications/$publicationId/comments'),
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-        },
-      );
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return List<Map<String, dynamic>>.from(data['comments'] ?? []);
-      } else {
-        return [];
-      }
-    } catch (e) {
-      return [];
-    }
-  }
-
-  void _showComments(String publicationId) {
-    final TextEditingController commentController = TextEditingController();
-    List<Map<String, dynamic>> comments = [];
-    bool isLoadingComments = true;
-
-    // Charger les commentaires depuis l'API
-    _loadComments(publicationId).then((loadedComments) {
-      if (mounted) {
-        // Mettre à jour l'état du dialog si nécessaire
-        comments = loadedComments;
-        isLoadingComments = false;
-      }
-    });
-
-    showDialog(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => AlertDialog(
-          title: const Text('Commentaires'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Liste des commentaires
-                if (isLoadingComments)
-                  const Padding(
-                    padding: EdgeInsets.all(20),
-                    child: CircularProgressIndicator(),
-                  )
-                else if (comments.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.all(20),
-                    child: Text(
-                      'Aucun commentaire pour le moment',
-                      style: TextStyle(color: Colors.grey),
-                    ),
-                  )
-                else
-                  SizedBox(
-                    height: 200,
-                    child: ListView.builder(
-                      itemCount: comments.length,
-                      itemBuilder: (context, index) {
-                        final comment = comments[index];
-                        return ListTile(
-                          leading: CircleAvatar(
-                            backgroundImage: comment['userId']?['profileImage'] != null
-                                ? NetworkImage(comment['userId']['profileImage'])
-                                : null,
-                            child: comment['userId']?['profileImage'] == null
-                                ? Text((comment['userId']?['name'] ?? 'U')[0].toUpperCase())
-                                : null,
-                          ),
-                          title: Text(comment['userId']?['name'] ?? 'Utilisateur'),
-                          subtitle: Text(comment['content'] ?? ''),
-                          trailing: Text(
-                            _formatDate(comment['createdAt'] ?? DateTime.now().toIso8601String()),
-                            style: const TextStyle(fontSize: 10, color: Colors.grey),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-
-                const Divider(),
-
-                // Ajouter un commentaire
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: commentController,
-                        decoration: const InputDecoration(
-                          hintText: 'Écrire un commentaire...',
-                          border: InputBorder.none,
                         ),
                       ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.send),
-                      onPressed: () async {
-                        if (commentController.text.trim().isNotEmpty) {
-                          await _addComment(publicationId, commentController.text.trim());
-                          commentController.clear();
-                          // Recharger les commentaires depuis l'API
-                          setState(() => isLoadingComments = true);
-                          final updatedComments = await _loadComments(publicationId);
-                          if (mounted) {
-                            setState(() {
-                              comments = updatedComments;
-                              isLoadingComments = false;
-                            });
-                          }
-                        }
-                      },
-                    ),
-                  ],
+
+                      // Loading overlay when getting location
+                      if (_isLocationLoading)
+                        Container(
+                          color: Colors.black.withValues(alpha: 0.3),
+                          child: const Center(
+                            child: CircularProgressIndicator(),
+                          ),
+                        ),
+
+                      // Panneau de paramètres avancés
+                      if (_showAdvancedMapSettings)
+                        Positioned(
+                          top: 10,
+                          left: 10,
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.2),
+                                  blurRadius: 6,
+                                ),
+                              ],
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Text(
+                                  'Paramètres carte',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    Checkbox(
+                                      value: _hdEnabled,
+                                      onChanged: (val) => _toggleHD(),
+                                    ),
+                                    const Text('Mode HD'),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    const Text('Zoom max: '),
+                                    SizedBox(
+                                      width: 60,
+                                      child: TextField(
+                                        keyboardType: TextInputType.number,
+                                        decoration: const InputDecoration(
+                                          isDense: true,
+                                          contentPadding: EdgeInsets.all(8),
+                                        ),
+                                        controller: TextEditingController(
+                                          text: _maxZoom.toString(),
+                                        ),
+                                        onSubmitted: (value) {
+                                          final zoom = int.tryParse(value);
+                                          if (zoom != null && zoom >= 1 && zoom <= 24) {
+                                            setState(() => _maxZoom = zoom);
+                                          }
+                                        },
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                      // Contrôle des couches de cartes
+                      if (_showLayerControl)
+                        Positioned(
+                          top: 10,
+                          right: 70,
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            width: 200,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.2),
+                                  blurRadius: 6,
+                                ),
+                              ],
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.layers, size: 16),
+                                    const SizedBox(width: 8),
+                                    const Text(
+                                      'Couches',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  height: 200,
+                                  child: ListView.builder(
+                                    itemCount: _tileLayers.length,
+                                    itemBuilder: (context, index) {
+                                      final tile = _tileLayers[index];
+                                      return GestureDetector(
+                                        onTap: () => _changeTileLayer(index),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+                                          margin: const EdgeInsets.only(bottom: 4),
+                                          decoration: BoxDecoration(
+                                            color: _currentTileIndex == index ? Colors.blue.withValues(alpha: 0.1) : Colors.transparent,
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            tile['name'],
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: _currentTileIndex == index ? Colors.blue : Colors.black,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                      // Contrôle des marqueurs
+                      if (_showMarkerControl)
+                        Positioned(
+                          bottom: 80,
+                          right: 10,
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.2),
+                                  blurRadius: 6,
+                                ),
+                              ],
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.location_pin, size: 16),
+                                    const SizedBox(width: 8),
+                                    const Text(
+                                      'Marqueurs',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                ElevatedButton(
+                                  onPressed: _startPlacingMarker,
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: Colors.blue,
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  ),
+                                  child: const Text('Ajouter un marqueur', style: TextStyle(fontSize: 12)),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                      // Boutons de contrôle
+                      Positioned(
+                        top: 10,
+                        right: 10,
+                        child: Column(
+                          children: [
+                            // Bouton paramètres
+                            FloatingActionButton.small(
+                              heroTag: 'settings',
+                              onPressed: _toggleAdvancedMapSettings,
+                              backgroundColor: Colors.white,
+                              child: Icon(
+                                _showAdvancedMapSettings ? Icons.close : Icons.settings,
+                                color: Colors.blue,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            // Bouton couches
+                            FloatingActionButton.small(
+                              heroTag: 'layers',
+                              onPressed: _toggleLayerControl,
+                              backgroundColor: Colors.white,
+                              child: Icon(
+                                Icons.layers,
+                                color: Colors.blue,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            // Bouton suivi temps réel
+                            FloatingActionButton.small(
+                              heroTag: 'tracking',
+                              onPressed: _toggleRealTimeTracking,
+                              backgroundColor: _isTrackingEnabled ? Colors.green : Colors.white,
+                              child: Icon(
+                                _isTrackingEnabled ? Icons.gps_fixed : Icons.gps_not_fixed,
+                                color: _isTrackingEnabled ? Colors.white : Colors.blue,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            // Bouton marqueurs
+                            FloatingActionButton.small(
+                              heroTag: 'markers',
+                              onPressed: _toggleMarkerControl,
+                              backgroundColor: Colors.white,
+                              child: Icon(
+                                Icons.location_pin,
+                                color: Colors.blue,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            // Bouton centrer sur ma position
+                            FloatingActionButton.small(
+                              heroTag: 'center',
+                              onPressed: () async {
+                                if (_currentPosition != null) {
+                                  _mapController.move(
+                                    LatLng(
+                                      _currentPosition!.latitude,
+                                      _currentPosition!.longitude,
+                                    ),
+                                    15.0,
+                                  );
+                                } else {
+                                  await _getCurrentLocation();
+                                }
+                              },
+                              backgroundColor: Colors.white,
+                              child: const Icon(Icons.my_location, color: Colors.blue),
+                            ),
+                            const SizedBox(height: 8),
+                            // Bouton rafraîchir marqueurs
+                            FloatingActionButton.small(
+                              heroTag: 'refresh',
+                              onPressed: _loadMarkers,
+                              backgroundColor: Colors.white,
+                              child: const Icon(Icons.refresh, color: Colors.blue),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      // Affichage de la position actuelle
+                      if (_currentPosition != null)
+                        Positioned(
+                          bottom: 20,
+                          left: 20,
+                          right: 20,
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.9),
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.1),
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                            child: Text(
+                              _placeName ?? _currentAddress ?? 'Position actuelle',
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        ),
+
+                      // Modale d'ajout de marqueur
+                      if (_showAddMarkerModal)
+                        Container(
+                          color: Colors.black.withValues(alpha: 0.5),
+                          child: Center(
+                            child: Container(
+                              width: 300,
+                              padding: const EdgeInsets.all(20),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Text(
+                                    'Ajouter un marqueur',
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  TextField(
+                                    controller: _titleController,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Titre',
+                                      border: OutlineInputBorder(),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  TextField(
+                                    controller: _commentController,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Commentaire',
+                                      border: OutlineInputBorder(),
+                                    ),
+                                    maxLines: 3,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      const Text('Couleur: '),
+                                      const SizedBox(width: 8),
+                                      GestureDetector(
+                                        onTap: () async {
+                                          final Color? pickedColor = await showDialog<Color>(
+                                            context: context,
+                                            builder: (context) => AlertDialog(
+                                              title: const Text('Choisir une couleur'),
+                                              content: SizedBox(
+                                                width: 200,
+                                                height: 200,
+                                                child: GridView.builder(
+                                                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                                                    crossAxisCount: 4,
+                                                    crossAxisSpacing: 8,
+                                                    mainAxisSpacing: 8,
+                                                  ),
+                                                  itemCount: _markerColors.length,
+                                                  itemBuilder: (context, index) {
+                                                    final color = _markerColors[index];
+                                                    return GestureDetector(
+                                                      onTap: () => Navigator.of(context).pop(color),
+                                                      child: Container(
+                                                        decoration: BoxDecoration(
+                                                          color: color,
+                                                          border: Border.all(
+                                                            color: _markerColor == color ? Colors.black : Colors.grey,
+                                                            width: _markerColor == color ? 3 : 1,
+                                                          ),
+                                                          borderRadius: BorderRadius.circular(8),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                ),
+                                              ),
+                                              actions: [
+                                                TextButton(
+                                                  onPressed: () => Navigator.of(context).pop(),
+                                                  child: const Text('Annuler'),
+                                                ),
+                                              ],
+                                            ),
+                                          );
+                                          if (pickedColor != null) {
+                                            setState(() => _markerColor = pickedColor);
+                                          }
+                                        },
+                                        child: Container(
+                                          width: 30,
+                                          height: 30,
+                                          decoration: BoxDecoration(
+                                            color: _markerColor,
+                                            border: Border.all(color: Colors.grey),
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      ElevatedButton(
+                                        onPressed: _pickPhotos,
+                                        child: const Text('Photos'),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      ElevatedButton(
+                                        onPressed: _pickVideos,
+                                        child: const Text('Vidéos'),
+                                      ),
+                                    ],
+                                  ),
+                                  if (_selectedPhotos.isNotEmpty)
+                                    Text('${_selectedPhotos.length} photo(s) sélectionnée(s)'),
+                                  if (_selectedVideos.isNotEmpty)
+                                    Text('${_selectedVideos.length} vidéo(s) sélectionnée(s)'),
+                                  const SizedBox(height: 20),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.end,
+                                    children: [
+                                      TextButton(
+                                        onPressed: _closeModals,
+                                        child: const Text('Annuler'),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      ElevatedButton(
+                                        onPressed: _addMarker,
+                                        child: const Text('Ajouter'),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Fermer'),
-            ),
-          ],
         ),
       ),
     );
   }
+}
 
-  Future<void> _addComment(String publicationId, String content) async {
-    try {
-      const String accessToken = 'your_access_token_here';
-
-      final response = await http.post(
-        Uri.parse('http://192.168.1.65:5000/api/publications/$publicationId/comments'),
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({'content': content}),
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        // Le commentaire a été ajouté avec succès
-        _loadPublications(); // Recharger les publications pour mettre à jour le compteur de commentaires
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erreur lors de l\'ajout du commentaire: $e')),
-        );
-      }
-    }
-  }
-
-  String _formatDate(String dateString) {
-    try {
-      final date = DateTime.parse(dateString);
-      final now = DateTime.now();
-      final difference = now.difference(date);
-
-      if (difference.inDays > 0) {
-        return '${difference.inDays}j';
-      } else if (difference.inHours > 0) {
-        return '${difference.inHours}h';
-      } else if (difference.inMinutes > 0) {
-        return '${difference.inMinutes}min';
-      } else {
-        return 'Maintenant';
-      }
-    } catch (e) {
-      return '';
-    }
+extension ColorExtension on Color {
+  int toARGB32() {
+    return ((a * 255).toInt() << 24) | ((r * 255).toInt() << 16) | ((g * 255).toInt() << 8) | (b * 255).toInt();
   }
 }

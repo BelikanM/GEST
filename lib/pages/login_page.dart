@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../widgets/patterned_background.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../services/auth_service.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -146,10 +146,12 @@ class LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
             ? 'Connexion réussie !'
             : 'Inscription réussie !';
 
-        // Stockage du token et des données utilisateur
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('auth_token', data['accessToken']);
-        await prefs.setString('user_data', jsonEncode(data['user']));
+        // Stockage des tokens et des données utilisateur avec AuthService
+        await AuthService.saveTokens(
+          data['accessToken'],
+          data['refreshToken'],
+        );
+        await AuthService.saveUserData(data['user']);
 
         _showSnackBar(message, Colors.green);
 
